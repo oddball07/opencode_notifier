@@ -7,6 +7,7 @@ const {
   applyInfo,
   applyMessage,
   applyPermissions,
+  applyForms,
   markFinished,
   snapshot,
   prune,
@@ -193,14 +194,20 @@ class Monitor {
     }
 
     const data = (event && event.data) || {};
-    const id = data.sessionID;
+    const id = data.sessionID ?? data.form?.sessionID;
     if (!id) return;
 
     const now = Date.now();
     const known = this.state.sessions.has(id);
     const handled = reduce(this.state, event, now);
 
-    if (!known && type !== 'session.deleted') this._refreshSession(id);
+    const isForm = type === 'form.created' || type === 'form.replied' || type === 'form.cancelled';
+    if (isForm) {
+      if (known) this._refreshForms();
+      else this._refreshSession(id).then(() => this._refreshForms()).catch(() => {});
+    } else if (!known && type !== 'session.deleted') {
+      this._refreshSession(id);
+    }
     if (type === 'session.created' || type === 'session.renamed' || type === 'session.moved') {
       this._refreshSession(id);
     }
@@ -219,17 +226,34 @@ class Monitor {
 
   _refreshSession(id) {
     const client = this.client;
-    if (!client) return;
+    if (!client) return Promise.resolve();
     const key = 'session:' + id;
-    if (this.inflight.has(key)) return;
+    if (this.inflight.has(key)) return Promise.resolve();
     this.inflight.add(key);
-    this._refreshInfo(id)
+    return this._refreshInfo(id)
       .then(() => this._refreshMessage(id))
       .catch(() => {})
       .finally(() => {
         this.inflight.delete(key);
         this._emit();
       });
+  }
+
+  _refreshForms() {
+    const client = this.client;
+    if (!client) return Promise.resolve();
+    const key = 'forms';
+    if (this.inflight.has(key)) return Promise.resolve();
+    this.inflight.add(key);
+    return client.request('/api/form')
+      .then((body) => {
+        if (body && Array.isArray(body.data)) {
+          applyForms(this.state, body.data, Date.now());
+          this._emit();
+        }
+      })
+      .catch(() => {})
+      .finally(() => this.inflight.delete(key));
   }
 
   _refreshInfo(id) {
@@ -306,6 +330,10 @@ class Monitor {
     }
 
     const permissionsPromise = client.request('/api/permission/request')
+      .then((body) => (body && Array.isArray(body.data) ? body.data : null))
+      .catch(() => null);
+
+    const formsPromise = client.request('/api/form')
       .then((body) => (body && Array.isArray(body.data) ? body.data : null))
       .catch(() => null);
 
@@ -389,6 +417,9 @@ class Monitor {
 
     const pendingPermissions = await permissionsPromise;
     if (pendingPermissions) applyPermissions(this.state, pendingPermissions, Date.now());
+
+    const pendingForms = await formsPromise;
+    if (pendingForms) applyForms(this.state, pendingForms, Date.now());
 
     // Known active sessions that vanished are finished; confirm in background.
     for (const id of previousActive) {

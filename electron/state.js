@@ -26,6 +26,7 @@ function ensure(state, id, now) {
     model: null,
     tokens: null,
     permission: null,
+    form: null,
     createdAt: now,
     updatedAt: now,
     busyAt: null,
@@ -85,6 +86,7 @@ function finish(rec, now, outcome, error) {
   }
   rec.phase = 'finished';
   rec.permission = null;
+  rec.form = null;
   rec.updatedAt = now;
 }
 
@@ -100,7 +102,7 @@ function errorMessage(err) {
 function reduceInner(state, event, now) {
   const type = event && event.type;
   const data = (event && event.data) || {};
-  const id = data.sessionID;
+  const id = data.sessionID ?? data.form?.sessionID ?? null;
 
   if (type === 'session.deleted') {
     if (!id) return false;
@@ -280,6 +282,35 @@ function reduceInner(state, event, now) {
       existing.updatedAt = now;
       return true;
     }
+    case 'form.created': {
+      if (!existing) return false;
+      const form = data.form;
+      if (!form || typeof form !== 'object') return false;
+      if (typeof form.id !== 'string' || !form.id) return false;
+      if (typeof form.title !== 'string') return false;
+      existing.form = {
+        id: form.id,
+        sessionID: typeof form.sessionID === 'string' ? form.sessionID : id,
+        title: form.title,
+        fields: Array.isArray(form.fields) ? form.fields.length : 0,
+        askedAt: now,
+      };
+      if (existing.active) existing.phase = 'question';
+      existing.updatedAt = now;
+      return true;
+    }
+    case 'form.replied':
+    case 'form.cancelled': {
+      if (!existing) return false;
+      const formID = data.formID ?? data.id ?? data.form?.id ?? null;
+      const matches = !formID || !existing.form || existing.form.id === formID;
+      if (matches) {
+        existing.form = null;
+        if (existing.active && existing.phase === 'question') existing.phase = 'thinking';
+      }
+      existing.updatedAt = now;
+      return true;
+    }
     case 'session.compaction.started':
     case 'session.compacted.started': {
       if (!existing || !existing.active) return false;
@@ -379,6 +410,17 @@ function permissionView(permission) {
   };
 }
 
+function formView(form) {
+  if (!form) return null;
+  return {
+    id: form.id,
+    sessionID: form.sessionID,
+    title: form.title,
+    fields: form.fields,
+    askedAt: form.askedAt ?? null,
+  };
+}
+
 function requestPermission(request, now, previous) {
   if (!request || typeof request !== 'object') return null;
   if (typeof request.id !== 'string' || !request.id) return null;
@@ -421,6 +463,49 @@ function applyPermissions(state, requests, now) {
     } else if (rec.permission && !malformed) {
       rec.permission = null;
       if (rec.active && rec.phase === 'approval') rec.phase = 'thinking';
+    }
+  }
+}
+
+function requestForm(form, now, previous) {
+  if (!form || typeof form !== 'object') return null;
+  if (typeof form.id !== 'string' || !form.id) return null;
+  if (typeof form.sessionID !== 'string' || !form.sessionID) return null;
+  return {
+    id: form.id,
+    sessionID: form.sessionID,
+    title: typeof form.title === 'string' && form.title ? form.title : 'Question',
+    fields: Array.isArray(form.fields) ? form.fields.length : 0,
+    askedAt: previous && previous.id === form.id && positive(previous.askedAt)
+      ? previous.askedAt
+      : now,
+  };
+}
+
+// Reconciles against the global pending-form list. Sessions absent from the
+// list lose their form so questions do not linger after replies.
+function applyForms(state, forms, now) {
+  if (!Array.isArray(forms)) return;
+
+  const pending = new Map();
+  let malformed = false;
+  for (const form of forms) {
+    const existing = form && typeof form.sessionID === 'string'
+      ? state.sessions.get(form.sessionID)
+      : null;
+    const next = requestForm(form, now, existing ? existing.form : null);
+    if (next && !pending.has(next.sessionID)) pending.set(next.sessionID, next);
+    else if (!next) malformed = true;
+  }
+
+  for (const rec of state.sessions.values()) {
+    const next = pending.get(rec.id);
+    if (next) {
+      rec.form = next;
+      if (rec.active) rec.phase = 'question';
+    } else if (rec.form && !malformed) {
+      rec.form = null;
+      if (rec.active && rec.phase === 'question') rec.phase = 'thinking';
     }
   }
 }
@@ -633,6 +718,7 @@ function snapshot(state, now) {
         outcome: rec.outcome,
         error: rec.error,
         permission: permissionView(rec.permission),
+        form: formView(rec.form),
       }))
       .sort((a, b) => {
         if (a.active !== b.active) return a.active ? -1 : 1;
@@ -666,6 +752,7 @@ function snapshot(state, now) {
         error: root.error,
         finishedAt: active ? null : lastFinished,
         permission: permissionView(root.permission),
+        form: formView(root.form),
         agents,
       },
     });
@@ -760,6 +847,7 @@ module.exports = {
   applyInfo,
   applyMessage,
   applyPermissions,
+  applyForms,
   tokenTotal,
   markFinished,
   snapshot,

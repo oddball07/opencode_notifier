@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { createState, reduce, snapshot, applyInfo, applyMessage, applyPermissions, prune, dismissFinished, dismissSession, dismissFamily, markFinished } = require('../electron/state');
+const { createState, reduce, snapshot, applyInfo, applyMessage, applyPermissions, applyForms, prune, dismissFinished, dismissSession, dismissFamily, markFinished } = require('../electron/state');
 
 const T = 1_000_000;
 const ev = (type, data) => ({ type, data });
@@ -1012,4 +1012,130 @@ test('prune deletes dismissed records but keeps visible finished groups and ance
   assert.ok(state.sessions.has('root'), 'ancestors of active sessions are kept');
   assert.ok(state.sessions.has('active'));
   assert.equal(snapshot(state, T + 200).groups.length, 2);
+});
+
+test('form events seed, clear on reply, and ignore mismatched ids', () => {
+  const state = createState();
+  reduce(state, ev('session.execution.started', { sessionID: 's' }), T);
+
+  reduce(state, ev('form.created', {
+    sessionID: 's',
+    form: {
+      id: 'f1',
+      sessionID: 's',
+      title: 'Choose a mode',
+      fields: [{ label: 'a' }, { label: 'b' }],
+    },
+  }), T + 10);
+
+  let group = snapshot(state, T + 10).groups[0];
+  assert.equal(group.phase, 'question');
+  assert.deepEqual(group.form, {
+    id: 'f1',
+    sessionID: 's',
+    title: 'Choose a mode',
+    fields: 2,
+    askedAt: T + 10,
+  });
+
+  assert.equal(reduce(state, ev('form.created', { sessionID: 's' }), T + 15), false,
+    'a missing form payload is ignored');
+
+  reduce(state, ev('form.replied', { sessionID: 's', formID: 'other' }), T + 20);
+  assert.equal(snapshot(state, T + 20).groups[0].form.id, 'f1', 'mismatched id keeps the form');
+
+  reduce(state, ev('form.replied', { sessionID: 's', formID: 'f1' }), T + 30);
+  group = snapshot(state, T + 30).groups[0];
+  assert.equal(group.form, null);
+  assert.equal(group.phase, 'thinking');
+
+  reduce(state, ev('form.created', {
+    sessionID: 's',
+    form: { id: 'f2', sessionID: 's', title: 'Next' },
+  }), T + 40);
+  assert.equal(snapshot(state, T + 40).groups[0].form.id, 'f2');
+
+  reduce(state, ev('form.cancelled', { sessionID: 's', formID: 'f2' }), T + 50);
+  group = snapshot(state, T + 50).groups[0];
+  assert.equal(group.form, null);
+  assert.equal(group.phase, 'thinking');
+});
+
+test('form.created with only data.form still targets the session', () => {
+  const state = createState();
+  reduce(state, ev('session.execution.started', { sessionID: 's' }), T);
+
+  reduce(state, ev('form.created', {
+    form: { id: 'f1', sessionID: 's', title: 'Pick', fields: [{}, {}] },
+  }), T + 10);
+
+  const group = snapshot(state, T + 10).groups[0];
+  assert.equal(group.phase, 'question');
+  assert.equal(group.form.id, 'f1');
+  assert.equal(group.form.title, 'Pick');
+  assert.equal(group.form.fields, 2);
+
+  reduce(state, ev('form.replied', { sessionID: 's' }), T + 20);
+  const after = snapshot(state, T + 20).groups[0];
+  assert.equal(after.form, null);
+  assert.equal(after.phase, 'thinking');
+});
+
+test('finish clears a pending form', () => {
+  const state = createState();
+  reduce(state, ev('session.execution.started', { sessionID: 's' }), T);
+  reduce(state, ev('form.created', {
+    sessionID: 's',
+    form: { id: 'f1', sessionID: 's', title: 'Q' },
+  }), T + 10);
+  assert.equal(state.sessions.get('s').form.id, 'f1');
+
+  reduce(state, ev('session.execution.succeeded', { sessionID: 's' }), T + 20);
+  assert.equal(state.sessions.get('s').form, null);
+  const group = snapshot(state, T + 20).groups[0];
+  assert.equal(group.form, null);
+  assert.equal(group.phase, 'finished');
+});
+
+test('applyForms seeds and clears pending forms', () => {
+  const state = createState();
+  applyInfo(state, { id: 'a', title: 'A', time: { created: T, busy: T } }, T, true);
+  applyInfo(state, { id: 'b', title: 'B', time: { created: T, busy: T } }, T, true);
+
+  applyForms(state, [{
+    id: 'f1',
+    sessionID: 'a',
+    title: 'Question',
+    fields: [{}, {}],
+  }], T + 10);
+
+  assert.equal(state.sessions.get('a').form.id, 'f1');
+  assert.equal(state.sessions.get('a').form.fields, 2);
+  assert.equal(state.sessions.get('a').phase, 'question');
+  assert.equal(state.sessions.get('b').form, null);
+
+  applyForms(state, [], T + 20);
+  assert.equal(state.sessions.get('a').form, null);
+  assert.equal(state.sessions.get('a').phase, 'thinking');
+});
+
+test('malformed form lists do not discard an existing form', () => {
+  const state = createState();
+  applyInfo(state, { id: 'a', title: 'A', time: { created: T, busy: T } }, T, true);
+  applyForms(state, [{
+    id: 'f1',
+    sessionID: 'a',
+    title: 'Question',
+    fields: [],
+  }], T + 10);
+  assert.equal(state.sessions.get('a').form.id, 'f1');
+
+  applyForms(state, [{ id: '', sessionID: 'a', title: 'Broken' }], T + 20);
+  assert.equal(state.sessions.get('a').form.id, 'f1');
+
+  applyForms(state, [{ id: 'f2', title: 'No session' }], T + 30);
+  assert.equal(state.sessions.get('a').form.id, 'f1');
+
+  applyForms(state, [], T + 40);
+  assert.equal(state.sessions.get('a').form, null);
 });

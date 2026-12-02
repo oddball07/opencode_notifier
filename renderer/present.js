@@ -31,6 +31,17 @@
     };
   }
 
+  function cloneForm(form) {
+    if (!form) return null;
+    return {
+      id: form.id ?? null,
+      sessionID: form.sessionID ?? null,
+      title: form.title ?? null,
+      fields: form.fields ?? 0,
+      askedAt: form.askedAt ?? null,
+    };
+  }
+
   function permissionRequest(permission) {
     const lines = [];
     if (permission.message) lines.push(String(permission.message));
@@ -40,8 +51,8 @@
     return lines.length ? lines.join('\n') : 'Permission required';
   }
 
-  function statusOf(active, permission, outcome) {
-    if (active) return permission ? 'needs' : 'running';
+  function statusOf(active, permission, form, outcome) {
+    if (active) return (permission || form) ? 'needs' : 'running';
     if (outcome === 'failed') return 'error';
     if (outcome === 'interrupted') return 'stopped';
     return 'done';
@@ -60,6 +71,7 @@
     const startedAt = Number.isFinite(source.startedAt) ? source.startedAt : null;
     const finishedAt = Number.isFinite(source.finishedAt) ? source.finishedAt : null;
     const permission = clonePermission(source.permission);
+    const form = cloneForm(source.form);
     const tokens = source.tokens ?? null;
     const tokenTotal = Number.isFinite(source.tokenTotal) ? source.tokenTotal : sumTokens(tokens);
     const elapsedMs = startedAt == null
@@ -67,7 +79,7 @@
       : active
         ? Math.max(0, now - startedAt)
         : Math.max(0, (finishedAt ?? startedAt) - startedAt);
-    const status = statusOf(active, permission, source.outcome);
+    const status = statusOf(active, permission, form, source.outcome);
 
     return {
       id: source.id,
@@ -93,6 +105,7 @@
       steps: count(source.steps),
       preview: source.preview ?? '',
       permission,
+      form,
       status,
       statusLabel: STATUS_LABELS[status],
     };
@@ -127,6 +140,7 @@
         outcome: group.outcome,
         error: group.error,
         permission: group.permission,
+        form: group.form,
       }, group, 0, true, now);
       rootRow.familyFinished = !group.active;
       rows.push(rootRow);
@@ -146,16 +160,26 @@
     return new Set();
   }
 
-  function oldestPermission(sessions, acked) {
-    const pending = sessions.filter((session) =>
-      session.permission && session.status === 'needs' && !acked.has(session.permission.id));
-    pending.sort((a, b) => {
-      const aTime = a.permission.askedAt ?? 0;
-      const bTime = b.permission.askedAt ?? 0;
+  function oldestAttention(sessions, ackedPermissions, ackedForms) {
+    const perms = toAckedSet(ackedPermissions);
+    const forms = toAckedSet(ackedForms);
+    const candidates = [];
+    for (const session of sessions) {
+      if (session.status !== 'needs') continue;
+      if (session.permission && !perms.has(session.permission.id)) {
+        candidates.push({ session, kind: 'permission', item: session.permission });
+      }
+      if (session.form && !forms.has(session.form.id)) {
+        candidates.push({ session, kind: 'form', item: session.form });
+      }
+    }
+    candidates.sort((a, b) => {
+      const aTime = a.item.askedAt ?? Infinity;
+      const bTime = b.item.askedAt ?? Infinity;
       if (aTime !== bTime) return aTime - bTime;
-      return String(a.permission.id ?? '').localeCompare(String(b.permission.id ?? ''));
+      return String(a.item.id ?? '').localeCompare(String(b.item.id ?? ''));
     });
-    return pending.length ? pending[0] : null;
+    return candidates.length ? candidates[0] : null;
   }
 
   function pendingPermissionIDs(snapshot) {
@@ -170,6 +194,33 @@
       }
     }
     return [...ids];
+  }
+
+  function pendingAttentionIDs(snapshot) {
+    const out = [];
+    const groups = snapshot && Array.isArray(snapshot.groups) ? snapshot.groups : [];
+    for (const group of groups) {
+      const rootActive = typeof group.rootActive === 'boolean' ? group.rootActive : !!group.active;
+      if (rootActive) {
+        if (group.permission && group.permission.id) {
+          out.push({ kind: 'permission', id: group.permission.id });
+        }
+        if (group.form && group.form.id) {
+          out.push({ kind: 'form', id: group.form.id });
+        }
+      }
+      const agents = Array.isArray(group.agents) ? group.agents : [];
+      for (const agent of agents) {
+        if (!agent.active) continue;
+        if (agent.permission && agent.permission.id) {
+          out.push({ kind: 'permission', id: agent.permission.id });
+        }
+        if (agent.form && agent.form.id) {
+          out.push({ kind: 'form', id: agent.form.id });
+        }
+      }
+    }
+    return out;
   }
 
   function newPendingPermissionIDs(snapshot, seen, acked) {
@@ -219,6 +270,12 @@
         resources: row.permission.resources,
         message: row.permission.message,
         askedAt: row.permission.askedAt,
+      } : null,
+      form: row.form ? {
+        id: row.form.id,
+        title: row.form.title,
+        fields: row.form.fields,
+        askedAt: row.form.askedAt,
       } : null,
       tokens: row.tokens,
       tokenTotal: row.tokenTotal,
@@ -288,6 +345,7 @@
     const now = Number.isFinite(options.now) ? options.now : Date.now();
     const collapsed = !!options.collapsed;
     const acked = toAckedSet(options.ackedPermissions);
+    const ackedForms = toAckedSet(options.ackedForms);
 
     const sessions = buildSessions(state, now);
     const activeSessions = sessions.filter((session) => session.active);
@@ -296,7 +354,7 @@
     const agentCount = sessions.filter((session) => !session.isRoot).length;
     const tokenTotal = sessions.reduce((sum, session) => sum + session.tokenTotal, 0);
 
-    const chosen = oldestPermission(sessions, acked);
+    const chosen = oldestAttention(sessions, acked, ackedForms);
     const anyError = sessions.some((session) =>
       session.status === 'error' || session.status === 'stopped');
 
@@ -387,16 +445,32 @@
 
     let needsInput = null;
     if (chosen) {
-      needsInput = {
-        permissionID: chosen.permission.id,
-        sessionID: chosen.permission.sessionID ?? chosen.id,
-        title: chosen.title,
-        agent: chosen.agent,
-        request: permissionRequest(chosen.permission),
-        othersRunning: activeSessions.filter((session) =>
-          session.id !== chosen.id && !session.permission).length,
-        directory: chosen.directory,
-      };
+      if (chosen.kind === 'form') {
+        needsInput = {
+          kind: 'form',
+          formID: chosen.item.id,
+          sessionID: chosen.item.sessionID ?? chosen.session.id,
+          title: chosen.session.title,
+          agent: chosen.session.agent,
+          question: chosen.item.title,
+          fields: chosen.item.fields,
+          othersRunning: activeSessions.filter((session) =>
+            session.id !== chosen.session.id && !session.form).length,
+          directory: chosen.session.directory,
+        };
+      } else {
+        needsInput = {
+          kind: 'permission',
+          permissionID: chosen.item.id,
+          sessionID: chosen.item.sessionID ?? chosen.session.id,
+          title: chosen.session.title,
+          agent: chosen.session.agent,
+          request: permissionRequest(chosen.item),
+          othersRunning: activeSessions.filter((session) =>
+            session.id !== chosen.session.id && !session.permission).length,
+          directory: chosen.session.directory,
+        };
+      }
     }
 
     let finished = null;
@@ -442,6 +516,7 @@
     buildSessions,
     deriveView,
     pendingPermissionIDs,
+    pendingAttentionIDs,
     newPendingPermissionIDs,
     resolveExpanded,
     resolvePermissionDismiss,

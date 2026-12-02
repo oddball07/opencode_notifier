@@ -37,6 +37,7 @@
     finishedNotified: false,
     finishedAutoCollapseAt: null,
     ackedPermissions: new Set(),
+    ackedForms: new Set(),
     volumeDragging: false,
     volume: loadVolume(),
   };
@@ -44,7 +45,8 @@
   let latestSnapshot = { connection: 'connecting', error: null, runningCount: 0, groups: [] };
   let currentView = null;
   let currentSignature = null;
-  const seenPermissions = new Set();
+  const seenAttention = new Set();
+  let firstAttention = true;
   let readySent = false;
   let resizeFrame = null;
   let resizeForce = false;
@@ -326,6 +328,49 @@
 
   function buildNeeds(view) {
     const needs = view.needsInput;
+
+    if (needs.kind === 'form') {
+      const formWrap = el('div', 'needs');
+
+      const formTitle = el('div', 'needs-title');
+      formTitle.append(statusIcon('input'));
+      formTitle.append(el('span', 'needs-agent', needs.agent || 'Agent'));
+      formTitle.append(document.createTextNode(' needs your input'));
+      formWrap.append(formTitle);
+
+      formWrap.append(el('div', 'task-line', needs.question));
+      formWrap.append(el('div', 'one-meta', plural(needs.fields, 'question', 'questions')));
+      formWrap.append(el('div', 'needs-meta', othersRunningText(needs.othersRunning)));
+
+      const formActions = el('div', 'needs-actions');
+      const openForm = el('button', 'btn primary', 'Open session');
+      openForm.type = 'button';
+      openForm.dataset.focus = 'open-session';
+      openForm.addEventListener('click', () => openSession(needs.sessionID, needs.directory));
+      const dismissForm = el('button', 'btn ghost', 'Dismiss');
+      dismissForm.type = 'button';
+      dismissForm.dataset.focus = 'dismiss-form';
+      dismissForm.addEventListener('click', () => {
+        ui.ackedForms.add(needs.formID);
+        const pending = present && typeof present.pendingAttentionIDs === 'function'
+          ? present.pendingAttentionIDs(latestSnapshot)
+          : [];
+        const hasPending = pending.some((entry) => (entry.kind === 'form'
+          ? !ui.ackedForms.has(entry.id)
+          : !ui.ackedPermissions.has(entry.id)));
+        if (hasPending) {
+          ui.permissionAutoOpen = true;
+        } else {
+          ui.permissionAutoOpen = false;
+          if (!ui.pinned) ui.collapsed = true;
+        }
+        renderCurrent();
+      });
+      formActions.append(openForm, dismissForm);
+      formWrap.append(formActions);
+      return formWrap;
+    }
+
     const wrap = el('div', 'needs');
 
     const title = el('div', 'needs-title');
@@ -516,17 +561,17 @@
       now: ui.now,
       collapsed: !expanded,
       ackedPermissions: ui.ackedPermissions,
+      ackedForms: ui.ackedForms,
     });
   }
 
   // Soft two-note chime on a new finished transition; shared lazy AudioContext.
-  function playFinishedTone() {
+  function playNotes(notes) {
     try {
-      if (ui.volume <= 0) return;
       toneCtx ??= new AudioContext();
       if (toneCtx.state !== 'running') toneCtx.resume().catch(() => {});
       const t0 = toneCtx.currentTime + 0.02;
-      [[523.25, 0], [783.99, 0.16]].forEach(([freq, delay]) => {
+      notes.forEach(([freq, delay]) => {
         const osc = toneCtx.createOscillator();
         const gain = toneCtx.createGain();
         osc.type = 'sine';
@@ -539,6 +584,16 @@
         osc.stop(t0 + delay + 0.65);
       });
     } catch { /* audio must never break state rendering */ }
+  }
+
+  function playFinishedTone() {
+    if (ui.volume <= 0) return;
+    playNotes([[523.25, 0], [783.99, 0.16]]);
+  }
+
+  function playAttentionTone() {
+    if (ui.volume <= 0) return;
+    playNotes([[880, 0], [659.25, 0.14]]);
   }
 
   function updateFinishedNotification(snapshot, now) {
@@ -577,18 +632,24 @@
 
     const notification = updateFinishedNotification(snapshot, now);
 
-    const pending = present && typeof present.pendingPermissionIDs === 'function'
-      ? present.pendingPermissionIDs(snapshot)
+    const attention = present && typeof present.pendingAttentionIDs === 'function'
+      ? present.pendingAttentionIDs(snapshot)
       : [];
-    const fresh = pending.filter((id) =>
-      !seenPermissions.has(id) && !ui.ackedPermissions.has(id));
+    const isAcked = (entry) => (entry.kind === 'form'
+      ? ui.ackedForms.has(entry.id)
+      : ui.ackedPermissions.has(entry.id));
+    const fresh = attention.filter((entry) =>
+      !seenAttention.has(entry.kind + ':' + entry.id) && !isAcked(entry));
+    const isFirstAttention = firstAttention;
+    if (snapshot.groups.length) firstAttention = false;
     if (fresh.length) {
       ui.collapsed = false;
       ui.permissionAutoOpen = true;
     }
-    for (const id of pending) seenPermissions.add(id);
+    if (fresh.length && !isFirstAttention) playAttentionTone();
+    for (const entry of attention) seenAttention.add(entry.kind + ':' + entry.id);
 
-    const hasPending = pending.some((id) => !ui.ackedPermissions.has(id));
+    const hasPending = attention.some((entry) => !isAcked(entry));
     if (ui.permissionAutoOpen && !hasPending) {
       ui.permissionAutoOpen = false;
       if (!ui.pinned && !(notification && notification.autoOpen)) ui.collapsed = true;

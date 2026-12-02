@@ -29,6 +29,7 @@ test('sync marks an active session online with one group', async () => {
     request(route) {
       if (route === '/api/session/active') return Promise.resolve({ data: { A: { type: 'running' } } });
       if (route === '/api/permission/request') return Promise.resolve({ data: [] });
+      if (route === '/api/form') return Promise.resolve({ data: [] });
       if (route === '/api/session/A') {
         return Promise.resolve({
           data: {
@@ -69,6 +70,7 @@ test('stale active snapshot does not revive a session that finished during sync'
     request(route) {
       if (route === '/api/session/active') return activeGate.then(() => ({ data: { B: { type: 'running' } } }));
       if (route === '/api/permission/request') return Promise.resolve({ data: [] });
+      if (route === '/api/form') return Promise.resolve({ data: [] });
       if (route === '/api/session/B') {
         return Promise.resolve({
           data: { id: 'B', title: 'B', time: { created: T, busy: T, idle: T + 500 } },
@@ -102,6 +104,7 @@ test('vanished detection skips a session that emitted an event during sync', asy
     request(route) {
       if (route === '/api/session/active') return activeGate.then(() => ({ data: {} }));
       if (route === '/api/permission/request') return Promise.resolve({ data: [] });
+      if (route === '/api/form') return Promise.resolve({ data: [] });
       return unexpected(route);
     },
   };
@@ -134,6 +137,7 @@ test('a rename during sync does not suppress an active snapshot', async () => {
     request(route) {
       if (route === '/api/session/active') return activeGate.then(() => ({ data: { B: { type: 'running' } } }));
       if (route === '/api/permission/request') return Promise.resolve({ data: [] });
+      if (route === '/api/form') return Promise.resolve({ data: [] });
       if (route === '/api/session/B') {
         return Promise.resolve({ data: { id: 'B', title: 'B renamed', time: { created: T, busy: T } } });
       }
@@ -165,6 +169,7 @@ test('sync seeds and clears pending permissions', async () => {
   monitor.client = {
     request(route) {
       if (route === '/api/permission/request') return Promise.resolve({ data: pending });
+      if (route === '/api/form') return Promise.resolve({ data: [] });
       if (route === '/api/session/active') return Promise.resolve({ data: { A: { type: 'running' } } });
       if (route === '/api/session/A') {
         return Promise.resolve({
@@ -308,4 +313,98 @@ test('dismissFamily hides a finished family and ignores an active family', () =>
   assert.equal(monitor.dismissFamily('live'), false);
   assert.equal(emissions, before);
   assert.equal(monitor.state.sessions.get('live').active, true);
+});
+
+test('sync seeds and clears pending forms', async () => {
+  const monitor = setup();
+  let pending = [{
+    id: 'f1',
+    sessionID: 'A',
+    title: 'Pick one',
+    fields: [{ label: 'a' }, { label: 'b' }],
+  }];
+
+  monitor.client = {
+    request(route) {
+      if (route === '/api/form') return Promise.resolve({ data: pending });
+      if (route === '/api/permission/request') return Promise.resolve({ data: [] });
+      if (route === '/api/session/active') return Promise.resolve({ data: { A: { type: 'running' } } });
+      if (route === '/api/session/A') {
+        return Promise.resolve({
+          data: { id: 'A', title: 'A', time: { created: T, busy: T } },
+        });
+      }
+      if (route.startsWith('/api/session?parentID=')) return Promise.resolve({ data: [] });
+      if (route.includes('/message?')) return Promise.resolve({ data: [] });
+      return unexpected(route);
+    },
+  };
+
+  await monitor._doSync();
+  let view = monitor.getSnapshot();
+  assert.equal(view.groups[0].form.id, 'f1');
+  assert.equal(view.groups[0].form.fields, 2);
+  assert.equal(view.groups[0].phase, 'question');
+
+  pending = [];
+  await monitor._doSync();
+  view = monitor.getSnapshot();
+  assert.equal(view.groups[0].form, null);
+  assert.equal(view.groups[0].phase, 'thinking');
+});
+
+test('form.created for an unknown session triggers a session refresh', async () => {
+  const monitor = setup();
+  const routes = [];
+  monitor.client = {
+    request(route) {
+      routes.push(route);
+      if (route === '/api/session/X') {
+        return Promise.resolve({ data: { id: 'X', title: 'X', time: { created: T, busy: T } } });
+      }
+      if (route === '/api/form') return Promise.resolve({ data: [] });
+      if (route.includes('/message?')) return Promise.resolve({ data: [] });
+      return unexpected(route);
+    },
+  };
+
+  monitor._handleEvent({
+    type: 'form.created',
+    data: { sessionID: 'X', form: { id: 'f1', title: 'Question' } },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  assert.ok(routes.includes('/api/session/X'));
+  assert.ok(routes.includes('/api/form'));
+  assert.ok(routes.indexOf('/api/session/X') < routes.indexOf('/api/form'),
+    'the session is refreshed before forms are applied');
+});
+
+test('form event fetches and applies the pending form', async () => {
+  const monitor = setup();
+  seedActive(monitor, 'A');
+  const routes = [];
+  monitor.client = {
+    request(route) {
+      routes.push(route);
+      if (route === '/api/form') {
+        return Promise.resolve({
+          data: [{ id: 'f1', sessionID: 'A', title: 'Pick one', fields: [{}, {}] }],
+        });
+      }
+      return unexpected(route);
+    },
+  };
+
+  monitor._handleEvent({
+    type: 'form.created',
+    data: { sessionID: 'A', form: { id: 'f1', title: 'Pick one' } },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  assert.ok(routes.includes('/api/form'));
+  const form = monitor.state.sessions.get('A').form;
+  assert.equal(form.id, 'f1');
+  assert.equal(form.fields, 2);
+  assert.equal(monitor.state.sessions.get('A').phase, 'question');
 });

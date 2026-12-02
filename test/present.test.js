@@ -7,6 +7,7 @@ const {
   buildSessions,
   deriveView,
   pendingPermissionIDs,
+  pendingAttentionIDs,
   newPendingPermissionIDs,
   resolveExpanded,
   resolvePermissionDismiss,
@@ -39,6 +40,7 @@ function makeGroup(overrides) {
     error: null,
     finishedAt: null,
     permission: null,
+    form: null,
     agents: [],
     ...overrides,
   };
@@ -63,6 +65,7 @@ function makeAgent(overrides) {
     tokens: { input: 1, output: 2, reasoning: 3, cache: { read: 4, write: 5 } },
     tokenTotal: 6,
     permission: null,
+    form: null,
     ...overrides,
   };
 }
@@ -652,4 +655,171 @@ test('advanceFinishedNotification opens once, collapses after 6s and resets', ()
   );
   assert.equal(resetEmpty.finishedNotified, false);
   assert.equal(resetEmpty.finishedAutoCollapseAt, null);
+});
+
+test('active form becomes needs-input with kind form', () => {
+  const group = makeGroup({
+    form: {
+      id: 'f1',
+      sessionID: 'ses_root',
+      title: 'Pick a mode',
+      fields: 3,
+      askedAt: 5_000,
+    },
+  });
+
+  const view = deriveView(makeSnapshot([group]), ui({ hadActive: true }));
+  assert.equal(view.mode, 'needs-input');
+  assert.equal(view.needsInput.kind, 'form');
+  assert.equal(view.needsInput.formID, 'f1');
+  assert.equal(view.needsInput.sessionID, 'ses_root');
+  assert.equal(view.needsInput.question, 'Pick a mode');
+  assert.equal(view.needsInput.fields, 3);
+  assert.equal(view.needsInput.permissionID, undefined);
+  assert.equal(view.needsInput.request, undefined);
+  assert.equal(view.header.dot, 'input');
+});
+
+test('finished forms are ignored by needs-input', () => {
+  const done = makeGroup({
+    id: 'ses_done',
+    active: false,
+    rootActive: false,
+    rootFinishedAt: NOW - 1_000,
+    startedAt: NOW - 5_000,
+    finishedAt: NOW - 1_000,
+    phase: 'finished',
+    outcome: 'succeeded',
+    form: {
+      id: 'f-done',
+      sessionID: 'ses_done',
+      title: 'Stale question',
+      fields: 1,
+      askedAt: 1_000,
+    },
+  });
+
+  const view = deriveView(makeSnapshot([done]), ui({ hadActive: true }));
+  assert.notEqual(view.mode, 'needs-input');
+  assert.equal(view.needsInput, null);
+});
+
+test('acked forms are skipped by needs-input', () => {
+  const group = makeGroup({
+    form: {
+      id: 'f1',
+      sessionID: 'ses_root',
+      title: 'Pick a mode',
+      fields: 1,
+      askedAt: 5_000,
+    },
+  });
+
+  const view = deriveView(makeSnapshot([group]), ui({
+    hadActive: true,
+    ackedForms: ['f1'],
+  }));
+  assert.notEqual(view.mode, 'needs-input');
+  assert.equal(view.needsInput, null);
+});
+
+test('pending attention IDs only include active sessions', () => {
+  const root = makeGroup({
+    permission: {
+      id: 'p-root', sessionID: 'ses_root', action: 'bash', resources: [], message: '', askedAt: 1,
+    },
+    form: {
+      id: 'f-root', sessionID: 'ses_root', title: 'Root question', fields: 1, askedAt: 2,
+    },
+    agents: [makeAgent({
+      permission: {
+        id: 'p-agent', sessionID: 'ses_child', action: 'read', resources: [], message: '', askedAt: 3,
+      },
+      form: {
+        id: 'f-agent', sessionID: 'ses_child', title: 'Agent question', fields: 1, askedAt: 4,
+      },
+    })],
+  });
+  const finished = makeGroup({
+    id: 'ses_done',
+    active: false,
+    rootActive: false,
+    rootFinishedAt: NOW - 1_000,
+    startedAt: NOW - 5_000,
+    finishedAt: NOW - 1_000,
+    phase: 'finished',
+    outcome: 'succeeded',
+    permission: {
+      id: 'p-done', sessionID: 'ses_done', action: 'edit', resources: [], message: '', askedAt: 5,
+    },
+    form: {
+      id: 'f-done', sessionID: 'ses_done', title: 'Done question', fields: 1, askedAt: 6,
+    },
+  });
+
+  assert.deepEqual(pendingAttentionIDs(makeSnapshot([root, finished])), [
+    { kind: 'permission', id: 'p-root' },
+    { kind: 'form', id: 'f-root' },
+    { kind: 'permission', id: 'p-agent' },
+    { kind: 'form', id: 'f-agent' },
+  ]);
+});
+
+test('viewSignature tracks form title changes', () => {
+  const group = makeGroup({
+    form: { id: 'f1', sessionID: 'ses_root', title: 'First', fields: 1, askedAt: 1_000 },
+  });
+  const base = deriveView(makeSnapshot([group]), ui());
+  const changed = JSON.parse(JSON.stringify(base));
+  changed.rows[0].form.title = 'Second';
+  assert.notEqual(viewSignature(base), viewSignature(changed));
+});
+
+test('form othersRunning excludes sessions that have their own form', () => {
+  const asking = makeGroup({
+    id: 'ses_form',
+    form: { id: 'f1', sessionID: 'ses_form', title: 'Question', fields: 1, askedAt: 1_000 },
+  });
+  const alsoAsking = makeGroup({
+    id: 'ses_form2',
+    form: { id: 'f2', sessionID: 'ses_form2', title: 'Other question', fields: 1, askedAt: 2_000 },
+  });
+  const running = makeGroup({ id: 'ses_running' });
+
+  const view = deriveView(makeSnapshot([asking, alsoAsking, running]), ui({ hadActive: true }));
+  assert.equal(view.needsInput.kind, 'form');
+  assert.equal(view.needsInput.othersRunning, 1);
+});
+
+test('oldest attention wins between a permission and a form', () => {
+  const olderForm = makeGroup({
+    id: 'ses_form',
+    title: 'Form task',
+    form: {
+      id: 'f1', sessionID: 'ses_form', title: 'Form question', fields: 2, askedAt: 1_000,
+    },
+  });
+  const newerPermission = makeGroup({
+    id: 'ses_perm',
+    title: 'Perm task',
+    permission: {
+      id: 'p1', sessionID: 'ses_perm', action: 'bash', resources: [], message: 'Allow?', askedAt: 2_000,
+    },
+  });
+
+  let view = deriveView(makeSnapshot([newerPermission, olderForm]), ui({ hadActive: true }));
+  assert.equal(view.mode, 'needs-input');
+  assert.equal(view.needsInput.kind, 'form');
+  assert.equal(view.needsInput.formID, 'f1');
+
+  const olderPermission = makeGroup({
+    id: 'ses_perm',
+    title: 'Perm task',
+    permission: {
+      id: 'p1', sessionID: 'ses_perm', action: 'bash', resources: [], message: 'Allow?', askedAt: 500,
+    },
+  });
+  view = deriveView(makeSnapshot([olderPermission, olderForm]), ui({ hadActive: true }));
+  assert.equal(view.needsInput.kind, 'permission');
+  assert.equal(view.needsInput.permissionID, 'p1');
 });
