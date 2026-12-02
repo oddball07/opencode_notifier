@@ -1,0 +1,139 @@
+# Handoff — OpenCode Session Widget
+
+## Purpose
+
+Windows Electron always-on-top overlay that monitors the local OpenCode background service and shows all active/finished sessions and subagents in a small pill (collapsed by default) that expands on hover/focus. It only reads the service API; the widget itself consumes no model tokens.
+
+## Current status
+
+Last progress checkpoint: 2026-12-02 — 77/77 unit tests pass (`npm test`), `npm run smoke` prints SMOKE_OK and exits 0. The finished chime, its header volume slider, and idle hover expansion were added today.
+
+77 unit tests pass, `npm run smoke` and the global `--smoke-test` pass, and the core expand/collapse/dismiss flows have been checked live (see Verification status). Not a git repo. Only dependency is Electron ^38 (devDependency); no UI framework, no bundler, no lint/build scripts.
+
+## Quick start / commands
+
+Start any prompt (widget runs globally):
+
+```
+opencode-widget
+```
+
+Dev mode:
+
+```
+cd D:\AI\opencode_widget; npm start
+```
+
+Tests:
+
+```
+npm test
+```
+
+Smoke test:
+
+```
+npm run smoke
+```
+
+Demo (separate profile, tray-less, seeded fake finished family for testing family ×):
+
+```
+opencode-widget --demo-finished
+```
+
+Stop: tray icon → Quit. There is no `--stop` command. Note: the header × only collapses the pill; it does not quit.
+
+Close all widget windows from PowerShell:
+
+```powershell
+Get-Process electron | Where-Object { $_.MainWindowTitle -eq 'OpenCode' } | ForEach-Object { $_.CloseMainWindow() }
+```
+
+Unlink the global command:
+
+```
+npm unlink -g opencode-session-widget
+```
+
+## Architecture / files
+
+- `electron/main.js` — BrowserWindow/tray, top-right anchor, 164x38 pill / 340x(auto, max 420) expansion animation (340ms `cubic-bezier(.2,.8,.2,1)`, forced even under reduced motion; continuous motion still reduced), IPC (`widget:`-prefixed channels: `state`, `resize`, `expand`, `dismiss`, `dismiss-family`, `open-session`, `ready`), single instance, smoke mode, `--demo-finished`.
+- `electron/preload.js` — context bridge exposing `window.widget` (state/resize/expand/dismiss/dismiss-family/open-session/clear-finished subscriptions, ready).
+- `electron/monitor.js` — service discovery/sync, active session IDs, `Session.Info`, ancestors, child sessions, latest messages, pending permissions (`/api/permission/request`), SSE events, state push, demo seed.
+- `electron/state.js` — reducer/snapshot (groups + subagents), model/tokens/permission, `rootActive`/`rootFinishedAt`, dismissed tombstones, prune, `dismissSession`/`dismissFamily`, permissions.
+- `electron/service.js` — `service.json` discovery, Basic auth, HTTP fetch, SSE parser.
+- `electron/geometry.js` — placement/clamp math.
+- `renderer/index.html`, `renderer/app.js`, `renderer/present.js`, `renderer/style.css` — UI. `app.js` handles default collapsed, hover/focus, 500ms hover grace, close suppression, needs/finished auto-open, persistent finished list, family ×/per-subagent ×, render signature, resize dedupe. Plays the soft finished chime (try/catch-guarded WebAudio, fires only on a new finished transition via the present.js autoOpen flag). Header volume slider persists in localStorage and previews the chime. `present.js` holds the pure view model (including derived `familyFinished`), signature, finished-notification and dismiss helpers. Local Inter + JetBrains Mono fonts. CSS panel-in fade and radius transition; 205x64 physical collapsed quirk at 125% DPI while the visible pill is 38 CSS. Idle hover expands a header-only panel so the volume slider is reachable (present.js `expanded = !collapsed`).
+- `bin/opencode-widget.js` — global command. Package name `opencode-session-widget`, bin name `opencode-widget`.
+- Tests — 77 total across geometry/state/present/monitor/service (`node --test`).
+- Assets — `assets/tray.png`, `renderer/fonts/InterVariable.woff2`, `renderer/fonts/JetBrainsMonoVariable.woff2`.
+- `README.md`.
+
+## Behavior contract
+
+- Collapsed by default in all states. The pill reflects idle / N running / needs input / finished.
+- Hover or focus expands in every state, including idle; idle expands to a header-only strip (dot/summary + volume slider, no ×) at 340 wide and collapses ~500ms after the pointer leaves. Collapsed idle stays 164x38.
+- Active work never auto-expands.
+- A new permission auto-expands and stays open until Dismiss, answer, or close.
+- The finished transition auto-expands for 6s then collapses, but the finished list is NEVER cleared.
+- A new finished transition plays a soft two-note chime (renderer WebAudio, no asset). The very first snapshot after launch never chimes, so restarting the widget stays silent even with old finished sessions listed.
+- Chime volume is adjustable with a small slider in the expanded header (next to ×); it is persisted in localStorage (`widget.chimeVolume`, default 0.5, mapped to peak gain 0.2 × value) and previews the chime ~250ms after the last change. The slider does not exist in the collapsed pill.
+- Persistent finished summary/list/footer/View.
+- Family × appears only when the whole family is inactive, and removes that family from the UI only. Per-subagent × removes one.
+- Dismissed items get tombstones; only tracked/current-run sessions are shown.
+- The header close × is suppressed from re-expanding while the pointer stays; it re-expands after leave/re-enter.
+- Idle pill is draggable across its whole surface. An active collapsed pill must be expanded first and is dragged by the header (the dot grip was removed).
+- Tray has Open / Quit; single instance.
+- Open Session/View runs `opencode mini --session <id>` in a new terminal at the session directory. There is no desktop deep link.
+
+## Data / API / environment
+
+- Windows, Node 24, Electron 38, OpenCode shared background service.
+- Service registration: `join(XDG_STATE_HOME or ~/.local/state, 'opencode', 'service.json')`.
+- Auth: Basic `opencode:<password>`.
+- The API is experimental. Endpoints read: `/api/session/active`, `/api/session`, `/api/session/:id`, `/api/session/:id/message`, `/api/session?parentID`, `/api/permission/request`, `/api/event` (SSE, data-only frames).
+
+## Verification status
+
+Verified:
+
+- 77 tests pass.
+- `npm run smoke` and global `opencode-widget --smoke-test` pass.
+- Live: hover expands partially at ~100ms and fully by ~400ms with no second jump.
+- Live: header close stays collapsed while the pointer remains; re-expands after leave/re-enter.
+- Live: demo family × removed only the fake family and left real rows; summary/footer updated.
+
+Not live-tested: idle-pill drag (CSS app-region) — the active session kept the widget non-idle. Test it with no active agents. The active collapsed pill is not draggable by the dot; expand and drag the header instead.
+
+## Known caveats
+
+- No lint or build scripts; no git.
+- No pre-launch history backfill.
+- No `--stop` command; quit via tray.
+- The demo is tray-less and uses a separate profile.
+- The expanded animation intentionally overrides OS reduced motion; continuous motion remains reduced.
+- Collapsed window measures ~205x64 physical at 125% DPI (Windows transparent-window minimum) while the visible pill is 38 CSS.
+- `widget:clear-finished` / `monitor.clearFinished` exists in preload + monitor but is not wired to any UI control (dead path).
+- The finished chime is skipped on the first snapshot (use a live finishing agent to test it, not the startup demo). Slider at 0 is silent with no preview; the slider lives only in the expanded header, and its value is per-profile (the demo profile has its own).
+- Hovering an idle widget widens it from 164 to 340 (header-only); this is intentional so the volume slider is reachable.
+
+## How to continue
+
+1. Start a fresh session in `D:\AI\opencode_widget`.
+2. Read `handoff.md` + `README.md`.
+3. Run `npm test` and `npm run smoke` first.
+4. Use `opencode-widget --demo-finished` for finished/family-× changes.
+5. Do not kill the user's OpenCode service or session.
+6. Keep tracking-contract changes covered by state/present tests.
+7. Restart the running widget after code changes; stop it with tray → Quit.
+
+## Suggested next work
+
+- Live-test idle pill drag with no active agents.
+- Live-test the needs-input/permission flow.
+- Live-test tray/quit.
+- Optional `--stop` command.
+- Delete or wire up the unused `clearFinished`/`widget:clear-finished` path.
+- Optional ESLint and build/packaging setup.
+- Optional: hide/disable the volume slider when idle if header space gets tight; add a renderer test harness if slider logic grows.
