@@ -6,9 +6,9 @@ Windows Electron always-on-top overlay that monitors the local OpenCode backgrou
 
 ## Current status
 
-Last progress checkpoint: 2026-12-02 — 92/92 unit tests pass (`npm test`), `npm run smoke` prints SMOKE_OK and exits 0. The finished chime, its header volume slider, idle hover expansion, and pending form/question alerts were added today.
+Status: finished (2026-12-02). 92/92 unit tests pass (`npm test`), `npm run smoke` and the global `--smoke-test` pass, and the core flows have been checked live (see Verification status). Source: https://github.com/oddball07/opencode_notifier (branch `main`, working tree clean). Only dependency is Electron ^38 (devDependency); no UI framework, no bundler, no lint/build scripts.
 
-92 unit tests pass, `npm run smoke` and the global `--smoke-test` pass, and the core expand/collapse/dismiss flows have been checked live (see Verification status). Not a git repo. Only dependency is Electron ^38 (devDependency); no UI framework, no bundler, no lint/build scripts.
+The finished chime, its header volume slider, idle hover expansion, pending form/question alerts, and phone notifications were the last additions.
 
 ## Quick start / commands
 
@@ -23,6 +23,15 @@ Dev mode:
 ```
 cd D:\AI\opencode_widget; npm start
 ```
+
+Git (source of truth):
+
+```
+git pull
+git status
+```
+
+Push after changes: `git add -A; git commit -m "..."; git push`.
 
 Tests:
 
@@ -93,7 +102,7 @@ npm unlink -g opencode-session-widget
 - Windows, Node 24, Electron 38, OpenCode shared background service.
 - Service registration: `join(XDG_STATE_HOME or ~/.local/state, 'opencode', 'service.json')`.
 - Auth: Basic `opencode:<password>`.
-- The API is experimental. Endpoints read: `/api/session/active`, `/api/session`, `/api/session/:id`, `/api/session/:id/message`, `/api/session?parentID`, `/api/permission/request`, `/api/event` (SSE, data-only frames).
+- The API is experimental. Endpoints read: `/api/session/active`, `/api/session`, `/api/session/:id`, `/api/session/:id/message`, `/api/session?parentID`, `/api/permission/request`, `/api/form`, `/api/event` (SSE, data-only frames).
 
 ## Verification status
 
@@ -104,12 +113,13 @@ Verified:
 - Live: hover expands partially at ~100ms and fully by ~400ms with no second jump.
 - Live: header close stays collapsed while the pointer remains; re-expands after leave/re-enter.
 - Live: demo family × removed only the fake family and left real rows; summary/footer updated.
+- Live: phone push confirmed — ntfy.sh cached root-finish pushes and a notification was received on the iPhone.
 
-Not live-tested: idle-pill drag (CSS app-region) — the active session kept the widget non-idle. Test it with no active agents. The active collapsed pill is not draggable by the dot; expand and drag the header instead.
+Not live-tested: the form/question card UI and the Plan-mode flow (covered by unit tests only), idle-pill drag (CSS app-region; test with no active agents), and tray/quit. The active collapsed pill is not draggable by the dot; expand and drag the header instead.
 
 ## Known caveats
 
-- No lint or build scripts; no git.
+- No lint or build scripts.
 - No pre-launch history backfill.
 - No `--stop` command; quit via tray.
 - The demo is tray-less and uses a separate profile.
@@ -127,7 +137,7 @@ Native phone control uses the official OpenCode iOS app (App Store, requires iOS
 Finish/prompt notifications are independent of the widget: a local OpenCode v2 plugin at `C:\Users\hiten\.config\opencode\plugins\phone-notify.ts` subscribes to the server event stream and POSTs to ntfy.
 
 - Notifies on root `session.execution.succeeded` / `failed` / `interrupted`, plus `permission.asked` and `form.created`; subagent finishes are skipped.
-- Dedupe: 30s in-memory map on `globalThis` (the server loads one plugin instance per location).
+- Dedupe: 30s TTL on `globalThis`, keyed by the event envelope id (the server loads one plugin instance per location).
 - Requires the free ntfy iOS app subscribed to the plugin's topic. The topic is the secret and is deliberately NOT in this repo — read it from the plugin file.
 - Messages pass through ntfy.sh; use a long random topic. If it leaks, edit the topic in the plugin and resubscribe.
 - The phone only notifies while the PC is awake and the OpenCode service is running.
@@ -137,6 +147,7 @@ Finish/prompt notifications are independent of the widget: a local OpenCode v2 p
 
 ## How to continue
 
+0. Source of truth: https://github.com/oddball07/opencode_notifier — pull before editing, push when done.
 1. Start a fresh session in `D:\AI\opencode_widget`.
 2. Read `handoff.md` + `README.md`.
 3. Run `npm test` and `npm run smoke` first.
@@ -145,7 +156,7 @@ Finish/prompt notifications are independent of the widget: a local OpenCode v2 p
 6. Keep tracking-contract changes covered by state/present tests.
 7. Restart the running widget after code changes; stop it with tray → Quit.
 
-## Suggested next work
+## Optional future work (project is finished)
 
 - Live-test idle pill drag with no active agents.
 - Live-test the needs-input/permission flow.
@@ -154,3 +165,6 @@ Finish/prompt notifications are independent of the widget: a local OpenCode v2 p
 - Delete or wire up the unused `clearFinished`/`widget:clear-finished` path.
 - Optional ESLint and build/packaging setup.
 - Optional: hide/disable the volume slider when idle if header space gets tight; add a renderer test harness if slider logic grows.
+- Answer forms from the widget (needs a POST/form reply helper and a field UI).
+
+Status: finished on 2026-12-02; the list above is optional ideas, not open work.
